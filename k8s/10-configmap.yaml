@@ -1,0 +1,11 @@
+apiVersion: v1
+kind: ConfigMap
+
+metadata:
+  name: web-config
+  namespace: cloudcounter
+
+data:
+  APP_TITLE: "CloudCounter"
+  REDIS_HOST: "redis"
+  REDIS_PORT: "6379"
