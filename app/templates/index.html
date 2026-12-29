@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="pl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ title }} — v{{ version }}</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body data-version="{{ version }}">
+  <main class="card">
+    <header class="card-header">
+      <div>
+        <p class="eyebrow">Kubernetes / Redis Demo</p>
+        <h1>{{ title }}</h1>
+      </div>
+      <span class="badge version-badge">v{{ version }}</span>
+    </header>
+
+    <section class="counter-box" aria-label="Licznik odwiedzin">
+      <span class="counter-label">Liczba odwiedzin (INCR page_views)</span>
+      {% if visits is not none %}
+        <strong class="counter-value">{{ visits }}</strong>
+      {% else %}
+        <strong class="counter-value counter-error">brak danych</strong>
+      {% endif %}
+    </section>
+
+    <dl class="meta">
+      <div>
+        <dt>Pod / host</dt>
+        <dd><code>{{ pod }}</code></dd>
+      </div>
+      <div>
+        <dt>Status Redis</dt>
+        <dd>
+          {% if db_status == "ok" %}
+            <span class="status status-ok">OK</span>
+          {% else %}
+            <span class="status status-err">Niedostępny</span>
+          {% endif %}
+        </dd>
+      </div>
+    </dl>
+
+    <footer class="card-footer">
+      <span>Podgląd JSON bez inkrementacji: <a href="/api/stats"><code>/api/stats</code></a></span>
+      <span>Sondy: <a href="/healthz"><code>/healthz</code></a> · <a href="/readyz"><code>/readyz</code></a></span>
+    </footer>
+  </main>
+</body>
+</html>
