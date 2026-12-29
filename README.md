@@ -14,9 +14,13 @@ Projekt semestralny z przedmiotu „Wprowadzenie do przetwarzania w chmurze”.
 3. [Skład zespołu i podział pracy](#skład-zespołu-i-podział-pracy)
 4. [Wykorzystane technologie](#wykorzystane-technologie)
 5. [Architektura projektu](#architektura-projektu)
-6. [Plan realizacji](#plan-realizacji)
-7. [Planowane testy](#planowane-testy)
-8. [Planowane rozszerzenia](#planowane-rozszerzenia)
+6. [Część aplikacyjna i budowa obrazów](#część-aplikacyjna-i-budowa-obrazów)
+7. [Testy lokalne aplikacji (przed Kubernetes)](#testy-lokalne-aplikacji-przed-kubernetes)
+8. [Integracja z Kubernetes i przekazanie do testów](#integracja-z-kubernetes-i-przekazanie-do-testów)
+9. [Plan realizacji](#plan-realizacji)
+10. [Planowane testy](#planowane-testy)
+11. [Planowane rozszerzenia](#planowane-rozszerzenia)
+12. [Odpowiedniki u dostawców chmurowych i kosztorys](#odpowiedniki-u-dostawców-chmurowych-i-kosztorys)
 
 ## Cel projektu
 
@@ -128,14 +132,97 @@ Wszystkie repliki aplikacji korzystają ze wspólnej bazy danych,
 dzięki czemu licznik jest niezależny od liczby działających
 replik aplikacji WEB.
 
+## Część aplikacyjna i budowa obrazów
+
+Aplikacja znajduje się w katalogu `app/` (`app.py`, `templates/index.html`,
+`static/style.css`, `requirements.txt`, `Dockerfile`, `.dockerignore`).
+Uruchamia Flask + Gunicorn na `0.0.0.0:8000` jako użytkownik nie-root
+(`appuser`, `uid=1000`), a konfigurację pobiera ze zmiennych środowiskowych
+(`APP_TITLE`, `REDIS_HOST`, `REDIS_PORT`, `APP_VERSION`, `HOSTNAME`).
+
+- `GET /` – wykonuje jeden atomowy `INCR page_views` w Redis i zwraca widok z tytułem, licznikiem, nazwą poda oraz wersją.
+- `GET /api/stats` – zwraca JSON (`visits`, `pod`, `version`) bez zmiany licznika (gdy klucz nie istnieje, przyjmuje `0`).
+- `GET /healthz` – sprawdza wyłącznie proces WWW (`200`).
+- `GET /readyz` – sprawdza `PING` do Redis z krótkim limitem czasu; przy braku bazy zwraca `503`. Sondy nie zmieniają licznika.
+
+Budowa obu wersji z **tego samego stanu repozytorium** (w `app/templates/index.html` i `app/static/style.css` dodano wyróżnienie wizualne wersji `1.1` na potrzeby `RollingUpdate`):
+
+```bash
+docker build --no-cache -t cloudcounter-web:1.0 --build-arg APP_VERSION=1.0 ./app
+docker build --no-cache -t cloudcounter-web:1.1 --build-arg APP_VERSION=1.1 ./app
+```
+
+## Testy lokalne aplikacji (przed Kubernetes)
+
+Weryfikacja wykonana w odizolowanej sieci Dockera (`cloudcounter-net`) z aliasem `redis` (bez wystawiania bazy na zewnątrz):
+
+```bash
+docker network create cloudcounter-net
+
+docker run -d --name redis-local \
+  --network cloudcounter-net \
+  --network-alias redis \
+  redis:7-alpine redis-server --appendonly yes
+
+docker run -d --name web-local \
+  --network cloudcounter-net \
+  -p 8000:8000 \
+  -e APP_TITLE=CloudCounter \
+  -e REDIS_HOST=redis \
+  -e REDIS_PORT=6379 \
+  -e HOSTNAME=local-web-1 \
+  cloudcounter-web:1.0
+
+docker exec web-local id
+curl -s http://127.0.0.1:8000/api/stats
+curl -s -o /dev/null -w "GET / -> %{http_code}\n" http://127.0.0.1:8000/
+curl -s -o /dev/null -w "GET / -> %{http_code}\n" http://127.0.0.1:8000/
+curl -s http://127.0.0.1:8000/api/stats
+curl -s -o /dev/null -w "healthz=%{http_code}\n" http://127.0.0.1:8000/healthz
+curl -s -o /dev/null -w "readyz=%{http_code}\n" http://127.0.0.1:8000/readyz
+
+docker stop redis-local
+curl -s -o /dev/null -w "down healthz=%{http_code}\n" http://127.0.0.1:8000/healthz
+curl -s -o /dev/null -w "down readyz=%{http_code}\n" http://127.0.0.1:8000/readyz
+curl -s -o /dev/null -w "down stats=%{http_code}\n" http://127.0.0.1:8000/api/stats
+
+docker start redis-local
+docker rm -f web-local
+docker run -d --name web-local \
+  --network cloudcounter-net \
+  -p 8000:8000 \
+  -e APP_TITLE=CloudCounter \
+  -e REDIS_HOST=redis \
+  -e REDIS_PORT=6379 \
+  -e HOSTNAME=local-web-2 \
+  cloudcounter-web:1.1
+
+sleep 1
+curl -s http://127.0.0.1:8000/api/stats
+
+docker rm -f web-local redis-local
+docker network rm cloudcounter-net
+```
+
+Potwierdzone rezultaty lokalne: `uid=1000(appuser)`, licznik `0` -> `2` (bez inkrementacji na `/api/stats`), przy zatrzymanym Redis `/healthz` = `200`, `/readyz` = `503`, `/api/stats` = `503`, a po podmianie na `1.1` licznik `2` pozostał zachowany.
+
+## Integracja z Kubernetes i przekazanie do testów
+
+- **Uzgodnienia do `k8s/30-web.yaml`:** nazwa kontenera `web`, `Deployment` (2 repliki, `maxSurge: 1`, `maxUnavailable: 0`, `requests`/`limits`, zmienne z `ConfigMap` `web-config` w namespace `cloudcounter`), `Service` `web` (`port: 80`, `targetPort: 8000`).
+- **Import obrazów do klastra `kind` (w środowisku z zainstalowanym `kind`):**
+  ```bash
+  kind load docker-image cloudcounter-web:1.0 cloudcounter-web:1.1 --name cloudcounter
+  ```
+- **Uwaga środowiskowa:** w Codespace używanym do budowy aplikacji narzędzie `kind` nie było zainstalowane, więc import do klastra oraz testy klastrowe (skalowanie `2 -> 5 -> 2`, wspólny licznik z różnych podów, samonaprawa, `RollingUpdate` `1.0 -> 1.1`, `rollback` do `1.0`) należy wykonać w środowisku z `kind` i odnotować jako osobne wyniki (nie mieszając ich z wcześniejszymi pomiarami infrastruktury Rafała).
+
 ## Plan realizacji
 
 - [x] Wykonanie ćwiczeń startowych.
 - [x] Wybór tematu projektu.
 - [x] Utworzenie repozytorium GitHub.
-- [ ] Opracowanie architektury projektu.
-- [ ] Przygotowanie aplikacji internetowej.
-- [ ] Przygotowanie obrazów Docker.
+- [x] Opracowanie architektury projektu.
+- [x] Przygotowanie aplikacji internetowej.
+- [x] Przygotowanie obrazów Docker.
 - [ ] Utworzenie klastra Kubernetes.
 - [ ] Przygotowanie manifestów YAML.
 - [ ] Konfiguracja Deployment oraz Service.
